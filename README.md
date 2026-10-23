@@ -200,10 +200,38 @@ Everything here lives outside the repo, on the host itself.
   sudo usermod -aG docker r-gmk
   ```
 - **Static LAN IP:** the mini PC must be `192.168.1.2` on `192.168.1.0/24`. The Caddyfile hardcodes both (local-only allowlist and the AdGuard upstream), and LAN devices use it as their DNS server. Set it with a DHCP reservation on the router or in netplan.
-- **Backup disk** mounted at `/mnt/backup`, in `/etc/fstab` (get the UUID with `sudo blkid`; `nofail` keeps the host booting without it):
+- **Backup disk** mounted at `/mnt/backup`, in `/etc/fstab` (find the path with `ls -l /dev/disk/by-id/`; `nofail` keeps the host booting without it):
   ```
-  UUID=b805fdcd-5d8f-444f-81d2-3c8d3e82c3c1 /mnt/backup ext4 defaults,nofail,x-systemd.device-timeout=10 0 2
+  /dev/disk/by-id/usb-SanDisk_Extreme_Pro_55AF_323632353442343032303330-0:0-part1 /mnt/backup ext4 defaults,nofail,x-systemd.device-timeout=30 0 2
   ```
+  Docker must start after it, so containers never bind-mount an empty `/mnt/backup`. `/etc/systemd/system/docker.service.d/after-backup-disk.conf`:
+  ```ini
+  [Unit]
+  After=mnt-backup.mount
+  ```
+  Make the empty mountpoint directory underneath immutable. Otherwise, while the disk is missing, Docker silently creates `/mnt/backup/media/...` on the system disk and Jellyfin/arr-stack run against empty folders. With it, those containers fail to start instead. Set it while the disk is unmounted (`sudo umount /mnt/backup`), or the flag lands on the disk's own root:
+  ```bash
+  sudo chattr +i /mnt/backup
+  ```
+  The USB disk has dropped off the bus while running (`USB disconnect` in `dmesg`). systemd does not remount fstab entries when a device comes back, and running containers keep the dead mount. `/etc/systemd/system/backup-disk-reattach.service` runs every time the disk appears (also at boot). It remounts the disk, detaching a dead mount left behind by any process still inside `/mnt/backup`, then restarts the containers that use it:
+  ```ini
+  [Unit]
+  Description=Mount /mnt/backup and restart the containers using it when the backup disk appears
+  After=mnt-backup.mount docker.service
+
+  [Service]
+  Type=oneshot
+  # After a drop, anything still inside /mnt/backup (e.g. a shell) keeps the old dead mount there: detach it and mount the new device
+  ExecStart=/bin/sh -c '[ "$$(findmnt -no MAJ:MIN /mnt/backup)" = "$$(lsblk -dnro MAJ:MIN /dev/disk/by-uuid/b805fdcd-5d8f-444f-81d2-3c8d3e82c3c1)" ] || { umount -l /mnt/backup; mount /mnt/backup; }'
+  ExecStart=/usr/bin/docker restart radarr sonarr qbittorrent jellyfin
+
+  [Install]
+  WantedBy=dev-disk-by\x2duuid-b805fdcd\x2d5d8f\x2d444f\x2d81d2\x2d3c8d3e82c3c1.device
+  ```
+  ```bash
+  sudo systemctl daemon-reload && sudo systemctl enable backup-disk-reattach.service
+  ```
+  The container list there must match every container that bind-mounts `/mnt/backup`. The disk UUID comes from `sudo blkid`, and `systemd-escape -p --suffix=device /dev/disk/by-uuid/<uuid>` gives the `WantedBy` name.
 - **Media paths:** `/mnt/backup/media/...` (Jellyfin, arr-stack) live on the external USB disk mounted at `/mnt/backup` (see `/etc/fstab`), owned by `r-gmk`.
 - **Tailscale** as an exit node (also approve it in the Tailscale admin console):
   ```bash
