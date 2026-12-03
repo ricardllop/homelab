@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import html
 import json
+import os
 import logging
 import re
 import signal
@@ -139,6 +140,7 @@ ANYCONNECT_HEADERS = {"X-Transcend-Version": "1", "X-Aggregate-Auth": "1",
                       "X-Support-HTTP-Auth": "true",
                       "Content-Type": "application/xml"}
 EGRESS_IP_URL = "https://api.ipify.org"
+VPN_ROUTE_SCRIPT = Path(__file__).with_name("vpn-route.sh")
 
 
 def _anyconnect_xml(kind: str, body: str) -> str:
@@ -447,18 +449,21 @@ class Sesame:
         return cookie
 
     async def _vpn_connect(self, cookie: str) -> asyncio.subprocess.Process:
-        proxy_ip = urlparse(self.cfg.office_proxy).hostname
+        proxy = urlparse(self.cfg.office_proxy)
+        proxy_ip = proxy.hostname
         proc = await asyncio.create_subprocess_exec(
             "openconnect", "--protocol=anyconnect", "--cookie-on-stdin",
             "--non-inter", f"--useragent={ANYCONNECT_UA}",
             # split tunnel: only the proxy goes through the VPN
-            "--script", f"vpn-slice {proxy_ip}/32", self.cfg.vpn_gateway,
+            "--script", f"sh {VPN_ROUTE_SCRIPT}", self.cfg.vpn_gateway,
             stdin=asyncio.subprocess.PIPE,
+            env={**os.environ, "OFFICE_ROUTE": proxy_ip},
         )
         proc.stdin.write(cookie.encode() + b"\n")
         await proc.stdin.drain()
         proc.stdin.close()
-        for _ in range(30):  # wait for vpn-slice to add the route
+        routed = False
+        for _ in range(30):  # wait for vpn-route.sh to add the route
             await asyncio.sleep(1)
             if proc.returncode is not None:
                 break
@@ -466,11 +471,23 @@ class Sesame:
                 "ip", "route", "get", proxy_ip,
                 stdout=asyncio.subprocess.PIPE)
             if b" dev tun" in (await route.communicate())[0]:
-                return proc
-        await _vpn_disconnect(proc)
-        raise await self._fail(
-            f"openconnect did not bring up the route to {proxy_ip} "
-            f"(exit {proc.returncode}, see container logs).")
+                routed = True
+                break
+        if not routed:
+            await _vpn_disconnect(proc)
+            raise await self._fail(
+                f"openconnect did not bring up the route to {proxy_ip} "
+                f"(exit {proc.returncode}, see container logs).")
+        try:  # fail with a clear reason instead of a 30s browser timeout
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(proxy_ip, proxy.port or 3128), 10)
+            writer.close()
+        except (OSError, asyncio.TimeoutError) as exc:
+            await _vpn_disconnect(proc)
+            raise await self._fail(
+                f"VPN is up but the office proxy {proxy_ip} is unreachable "
+                f"through it ({exc!r}) — see the vpn-route log line.")
+        return proc
 
     # --- clocking ----------------------------------------------------------
     async def get_clock_state(self) -> str:
