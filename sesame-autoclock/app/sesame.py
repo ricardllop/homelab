@@ -156,6 +156,29 @@ def _xml_tag(text: str, tag: str) -> str | None:
     return html.unescape(m.group(1).strip()) if m else None
 
 
+async def _proxy_connect_status(host: str, port: int, target: str) -> str:
+    """Status line of an HTTP CONNECT through the proxy, plus its
+    Proxy-Authenticate schemes when it wants credentials."""
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(host, port), 10)
+    try:
+        writer.write(f"CONNECT {target}:443 HTTP/1.1\r\n"
+                     f"Host: {target}:443\r\n\r\n".encode())
+        await writer.drain()
+        lines = []
+        for _ in range(30):  # status line + headers, up to the blank line
+            line = (await asyncio.wait_for(reader.readline(), 15)).decode(
+                "latin-1").strip()
+            if not line:
+                break
+            lines.append(line)
+    finally:
+        writer.close()
+    auth = [h.split(":", 1)[1].strip() for h in lines[1:]
+            if h.lower().startswith("proxy-authenticate:")]
+    return (lines[0] if lines else "empty answer") + (
+        f" (Proxy-Authenticate: {', '.join(auth)})" if auth else "")
+
 async def _vpn_disconnect(proc) -> None:
     """SIGINT makes openconnect log the session out before exiting."""
     if proc.returncode is None:
@@ -397,7 +420,13 @@ class Sesame:
         try:
             self._proxy = self.cfg.office_proxy
             page = await self._page_or_launch()
-            await page.goto(EGRESS_IP_URL, wait_until="domcontentloaded")
+            try:
+                await page.goto(EGRESS_IP_URL, wait_until="domcontentloaded")
+            except Exception as exc:
+                raise await self._fail(
+                    f"Egress check through the office proxy failed "
+                    f"({type(exc).__name__}) although the proxy accepted the "
+                    "tunnel — likely an MTU problem on the VPN.")
             ip = (await page.inner_text("body")).strip()
             if ip != self.cfg.office_egress_ip:
                 raise await self._fail(
@@ -478,15 +507,19 @@ class Sesame:
             raise await self._fail(
                 f"openconnect did not bring up the route to {proxy_ip} "
                 f"(exit {proc.returncode}, see container logs).")
-        try:  # fail with a clear reason instead of a 30s browser timeout
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(proxy_ip, proxy.port or 3128), 10)
-            writer.close()
+        # ask the proxy for a tunnel like the browser will, and fail with its
+        # actual answer (e.g. 407 + auth scheme) instead of a browser timeout
+        try:
+            answer = await _proxy_connect_status(
+                proxy_ip, proxy.port or 3128, urlparse(EGRESS_IP_URL).hostname)
         except (OSError, asyncio.TimeoutError) as exc:
+            answer = f"no answer ({exc!r})"
+        if answer.split(" ", 2)[1:2] != ["200"]:
             await _vpn_disconnect(proc)
             raise await self._fail(
-                f"VPN is up but the office proxy {proxy_ip} is unreachable "
-                f"through it ({exc!r}) — see the vpn-route log line.")
+                f"VPN is up but the office proxy {proxy_ip} does not tunnel: "
+                f"{answer}")
+        log.info("office proxy CONNECT ok: %s", answer)
         return proc
 
     # --- clocking ----------------------------------------------------------
