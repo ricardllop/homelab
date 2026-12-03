@@ -113,6 +113,13 @@ MS_PROOF_SMS = (
     '[data-value="OneWaySMS"], [data-value="TwoWaySMS"], '
     ':text-matches("Enviar un mensaje de texto", "i")'
 )
+# hidden behind "Show more verification methods" on some sign-ins (the VPN's)
+MS_PROOF_SHOW_MORE = "#idA_SAOTCS_ShowMoreProofs:visible"
+# "Enter code" view: which proof it expects, and the link back to the chooser
+# (the VPN sign-in opens straight on the Authenticator-app code, not SMS)
+MS_OTC_METHOD = 'input[name="mfaAuthMethod"]'
+MS_OTC_DESCRIPTION = "#idDiv_SAOTCC_Description"
+MS_OTHER_WAY = "#signInAnotherWay:visible"
 MS_PROOF_CODE = ':text-matches("código de verificación|verification code", "i")'
 MS_NUMBER_MATCH = "#idRichContext_DisplaySign"
 MS_SUBMIT = 'input[type="submit"]:visible, button[type="submit"]:visible'
@@ -178,6 +185,7 @@ class Sesame:
         # per-employee API prefix learned from sniffed URLs (host + employee id)
         self._api_base: str | None = None
         self._proxy: str | None = None  # browser proxy, see _office_route
+        self._mfa_switched = False  # left a non-SMS code view this login
 
     # --- browser lifecycle ---------------------------------------------
     async def _page_or_launch(self) -> Page:
@@ -249,6 +257,7 @@ class Sesame:
         """Answer Sesame/Microsoft login pages until `await done(page)` is
         truthy, and return that value (also used for the VPN's SAML login)."""
         number_notified = False
+        self._mfa_switched = False
         last_url = ""
         for _ in range(LOGIN_MAX_STEPS):
             await page.wait_for_timeout(LOGIN_STEP_WAIT_MS)
@@ -306,7 +315,19 @@ class Sesame:
 
         otc = page.locator(MS_OTC)
         if await otc.count() and await otc.first.is_visible():
-            code = await self.bot.ask("🔐 MFA: reply with the code you received by SMS.")
+            method = page.locator(MS_OTC_METHOD)
+            if (not self._mfa_switched and await method.count()
+                    and "SMS" not in await method.first.input_value()
+                    and await page.locator(MS_OTHER_WAY).count()):
+                # wants another proof's code: go back to the chooser for SMS
+                # (once — if SMS is not offered, ask for whatever this is)
+                self._mfa_switched = True
+                await page.locator(MS_OTHER_WAY).first.click()
+                return number_notified
+            desc = page.locator(MS_OTC_DESCRIPTION)
+            hint = ((await desc.first.inner_text()).strip() if await desc.count()
+                    else "Enter the verification code.")
+            code = await self.bot.ask(f"🔐 MFA: {hint}\nReply with the code here.")
             await otc.first.fill(re.sub(r"\D", "", code))
             await page.locator(MS_SUBMIT).first.click()
             return number_notified
@@ -316,6 +337,10 @@ class Sesame:
         if await sms.count() and await sms.first.is_visible():
             await sms.first.click()
             await self.bot.send("📲 Requested the verification code by SMS.")
+            return number_notified
+        more = page.locator(MS_PROOF_SHOW_MORE)
+        if await more.count():
+            await more.first.click()  # reveals the SMS option
             return number_notified
         proof = page.locator(MS_PROOF_CODE)
         if await proof.count() and await proof.last.is_visible():
