@@ -87,9 +87,11 @@ class ClockScheduler:
             )
             return
 
-        if work_type_for_day(today, self.state.remote_days()) == "Normal":
+        office = work_type_for_day(today, self.state.remote_days()) == "Normal"
+        if office and not self.cfg.vpn_gateway:
             # office day: "Normal" clock-ins are IP-blocked from outside the
             # office network, so the bot must not click anything — remind only
+            # (with VPN_GATEWAY set it clocks through Sesame._office_route)
             await self._plan_office_day(today, work_minutes, hits, half_day, evidence)
             return
 
@@ -108,6 +110,8 @@ class ClockScheduler:
             self._schedule_event(name, when)
 
         lines = [f"📋 Plan for {today} (reply /skip to cancel):",
+                 "🏢 Work type: Normal (office day, via VPN + office proxy)"
+                 if office else
                  "🏠 Work type: Remote"
                  + (" (office day switched with /doremote)"
                     if self.state.is_remote_day(today) else "")]
@@ -302,11 +306,12 @@ class ClockScheduler:
             log.info("skipping %s: no longer in today's plan", name)
             return  # replanned (/undoremote) while this job was pending
         work_type = work_type_for_day(today, self.state.remote_days())
+        office = work_type == "Normal"
         action = {
             "clock_in": lambda: self.sesame.clock_in(work_type),
-            "break_start": self.sesame.start_break,
+            "break_start": lambda: self.sesame.start_break(office),
             "break_end": lambda: self.sesame.clock_in(work_type),
-            "clock_out": self.sesame.clock_out,
+            "clock_out": lambda: self.sesame.clock_out(office),
         }[name]
         last_error: Exception | None = None
         for attempt in (1, 2):

@@ -1,9 +1,13 @@
 import asyncio
+import contextlib
+import html
 import json
 import logging
 import re
+import signal
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from playwright.async_api import Page, async_playwright
 
@@ -120,6 +124,40 @@ LOGIN_STEP_WAIT_MS = 3000
 LOGIN_MAX_STEPS = 100  # x3s = up to ~5 min, enough to approve MFA on the phone
 
 
+# Cisco AnyConnect handshake for the office route (see Sesame._office_route).
+# The gateway only offers SAML login to clients that look like AnyConnect.
+ANYCONNECT_VERSION = "4.7.00136"
+ANYCONNECT_UA = f"AnyConnect Linux_64 {ANYCONNECT_VERSION}"
+ANYCONNECT_HEADERS = {"X-Transcend-Version": "1", "X-Aggregate-Auth": "1",
+                      "X-Support-HTTP-Auth": "true",
+                      "Content-Type": "application/xml"}
+EGRESS_IP_URL = "https://api.ipify.org"
+
+
+def _anyconnect_xml(kind: str, body: str) -> str:
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            f'<config-auth client="vpn" type="{kind}" aggregate-auth-version="2">'
+            f'<version who="vpn">{ANYCONNECT_VERSION}</version>'
+            f"<device-id>linux-64</device-id>{body}</config-auth>")
+
+
+def _xml_tag(text: str, tag: str) -> str | None:
+    """Inner text of the first <tag ...>...</tag> (entities decoded)."""
+    m = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", text, re.S)
+    return html.unescape(m.group(1).strip()) if m else None
+
+
+async def _vpn_disconnect(proc) -> None:
+    """SIGINT makes openconnect log the session out before exiting."""
+    if proc.returncode is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            await asyncio.wait_for(proc.wait(), 15)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+
 class SesameError(Exception):
     pass
 
@@ -139,6 +177,7 @@ class Sesame:
         self._api_auth: dict[str, str] = {}
         # per-employee API prefix learned from sniffed URLs (host + employee id)
         self._api_base: str | None = None
+        self._proxy: str | None = None  # browser proxy, see _office_route
 
     # --- browser lifecycle ---------------------------------------------
     async def _page_or_launch(self) -> Page:
@@ -150,6 +189,9 @@ class Sesame:
         self._ctx = await self._pw.chromium.launch_persistent_context(
             user_data_dir=str(self.cfg.data_dir / "profile"),
             headless=self.cfg.headless,
+            # set only inside _office_route (persistent contexts take a proxy
+            # at launch only, hence the relaunch there)
+            proxy={"server": self._proxy} if self._proxy else None,
             args=["--disable-dev-shm-usage"],
             viewport={"width": 1366, "height": 900},
             locale="es-ES",
@@ -201,6 +243,11 @@ class Sesame:
 
     async def _ensure_logged_in(self, page: Page) -> None:
         await page.goto(APP_URL, wait_until="domcontentloaded")
+        await self._drive_login(page, self._on_dashboard)
+
+    async def _drive_login(self, page: Page, done):
+        """Answer Sesame/Microsoft login pages until `await done(page)` is
+        truthy, and return that value (also used for the VPN's SAML login)."""
         number_notified = False
         last_url = ""
         for _ in range(LOGIN_MAX_STEPS):
@@ -208,8 +255,9 @@ class Sesame:
             if page.url != last_url:
                 log.info("login step, now at: %s", page.url.split("?")[0])
                 last_url = page.url
-            if await self._on_dashboard(page):
-                return
+            result = await done(page)
+            if result:
+                return result
             try:
                 if any(h in page.url for h in MS_HOSTS):
                     number_notified = await self._microsoft_step(page, number_notified)
@@ -305,6 +353,100 @@ class Sesame:
             await submit.first.click()
         return number_notified
 
+    # --- office route: Cisco VPN + corporate proxy ---------------------------
+    @contextlib.asynccontextmanager
+    async def _office_route(self, office: bool):
+        """Office-day clock actions ("Normal") only pass Sesame's IP check
+        from the office egress IP, so when VPN_GATEWAY is set: open the VPN
+        (split tunnel to the proxy only), relaunch the browser behind the
+        office proxy, verify the egress IP, run the action, tear it all down.
+        Caller must hold self._lock."""
+        if not (office and self.cfg.vpn_gateway):
+            yield
+            return
+        cookie = await self._vpn_session_cookie()
+        await self._close()  # the next launch picks up self._proxy
+        vpn = await self._vpn_connect(cookie)
+        try:
+            self._proxy = self.cfg.office_proxy
+            page = await self._page_or_launch()
+            await page.goto(EGRESS_IP_URL, wait_until="domcontentloaded")
+            ip = (await page.inner_text("body")).strip()
+            if ip != self.cfg.office_egress_ip:
+                raise await self._fail(
+                    f"Office route egress IP is {ip!r}, expected "
+                    f"{self.cfg.office_egress_ip} — not clocking.")
+            log.info("office route up, egress %s", ip)
+            yield
+        finally:
+            await self._close()
+            self._proxy = None
+            await _vpn_disconnect(vpn)
+
+    async def _vpn_session_cookie(self) -> str:
+        """AnyConnect SAML (sso-v2) login, as openconnect-sso does it, but
+        through this browser profile: Microsoft cookies are usually already
+        there, and any MFA prompt goes through Telegram like Sesame's."""
+        page = await self._page_or_launch()
+        gw = f"https://{self.cfg.vpn_gateway}/"
+        http = await self._pw.request.new_context(
+            user_agent=ANYCONNECT_UA, extra_http_headers=ANYCONNECT_HEADERS)
+        try:
+            init = await (await http.post(gw, data=_anyconnect_xml("init", (
+                f"<group-access>{gw}</group-access><capabilities>"
+                "<auth-method>single-sign-on-v2</auth-method></capabilities>"
+            )))).text()
+            login_url, final_url, cookie_name, opaque = (
+                _xml_tag(init, t) for t in (
+                    "sso-v2-login", "sso-v2-login-final",
+                    "sso-v2-token-cookie-name", "opaque"))
+            if not (login_url and final_url and cookie_name):
+                raise await self._fail(f"VPN gateway did not offer SAML login: {init[:300]}")
+
+            async def token(_page):
+                cookies = await self._ctx.cookies(final_url)
+                return next((c["value"] for c in cookies
+                             if c["name"] == cookie_name), None)
+
+            await page.goto(login_url, wait_until="domcontentloaded")
+            sso_token = await self._drive_login(page, token)
+            reply = await (await http.post(gw, data=_anyconnect_xml("auth-reply", (
+                f'<session-token/><session-id/><opaque is-for="sg">{opaque}</opaque>'
+                f"<auth><sso-token>{html.escape(sso_token)}</sso-token></auth>"
+            )))).text()
+        finally:
+            await http.dispose()
+        cookie = _xml_tag(reply, "session-token")
+        if not cookie:
+            raise await self._fail(f"VPN login rejected: {reply[:300]}")
+        return cookie
+
+    async def _vpn_connect(self, cookie: str) -> asyncio.subprocess.Process:
+        proxy_ip = urlparse(self.cfg.office_proxy).hostname
+        proc = await asyncio.create_subprocess_exec(
+            "openconnect", "--protocol=anyconnect", "--cookie-on-stdin",
+            "--non-inter", f"--useragent={ANYCONNECT_UA}",
+            # split tunnel: only the proxy goes through the VPN
+            "--script", f"vpn-slice {proxy_ip}/32", self.cfg.vpn_gateway,
+            stdin=asyncio.subprocess.PIPE,
+        )
+        proc.stdin.write(cookie.encode() + b"\n")
+        await proc.stdin.drain()
+        proc.stdin.close()
+        for _ in range(30):  # wait for vpn-slice to add the route
+            await asyncio.sleep(1)
+            if proc.returncode is not None:
+                break
+            route = await asyncio.create_subprocess_exec(
+                "ip", "route", "get", proxy_ip,
+                stdout=asyncio.subprocess.PIPE)
+            if b" dev tun" in (await route.communicate())[0]:
+                return proc
+        await _vpn_disconnect(proc)
+        raise await self._fail(
+            f"openconnect did not bring up the route to {proxy_ip} "
+            f"(exit {proc.returncode}, see container logs).")
+
     # --- clocking ----------------------------------------------------------
     async def get_clock_state(self) -> str:
         async with self._lock:
@@ -363,7 +505,7 @@ class Sesame:
 
     async def clock_in(self, work_type: str) -> str:
         """work_type: the Entrar dropdown option, see work_type_for_day()."""
-        async with self._lock:
+        async with self._lock, self._office_route(work_type == "Normal"):
             page = await self._page_or_launch()
             await self._ensure_logged_in(page)
             if await self._verified_state(page) == "in":
@@ -389,8 +531,9 @@ class Sesame:
             await self._confirm_api_state("in", "Entrar")
             return "ok"
 
-    async def clock_out(self) -> str:
-        async with self._lock:
+    async def clock_out(self, office: bool = False) -> str:
+        """office: an office day, so go through _office_route."""
+        async with self._lock, self._office_route(office):
             page = await self._page_or_launch()
             await self._ensure_logged_in(page)
             if await self._verified_state(page) == "out":
@@ -405,13 +548,14 @@ class Sesame:
             await self._confirm_api_state("out", "Salir")
             return "ok"
 
-    async def start_break(self) -> str:
+    async def start_break(self, office: bool = False) -> str:
         """Lunch pause: Pausa -> Lunch.
 
         Distinct from clock_out (Salir), which ends the whole day rather than
         pausing it — the two buttons appear side by side once clocked in.
+        office: as in clock_out.
         """
-        async with self._lock:
+        async with self._lock, self._office_route(office):
             page = await self._page_or_launch()
             await self._ensure_logged_in(page)
             state = await self._verified_state(page)

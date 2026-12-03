@@ -5,4 +5,7 @@ services:
     volumes:
       - ./data:/data
     shm_size: 512mb
+    # openconnect needs a tun device for the office route (VPN_GATEWAY)
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
     restart: unless-stopped

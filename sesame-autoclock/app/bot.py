@@ -303,7 +303,8 @@ class TgBot:
 
     async def _cmd_out(self, update: Update, _):
         await update.message.reply_text("Clocking out…")
-        result = await self.sesame.clock_out()
+        result = await self.sesame.clock_out(work_type_for_day(
+            date.today(), self.state.remote_days()) == "Normal")
         await update.message.reply_text(
             "⚪ Clocked out." if result != "already" else "Already clocked out."
         )

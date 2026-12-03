@@ -33,6 +33,13 @@ class Config:
     office_remind_nag_minutes: int  # clock-in reminder spacing after those
     office_remind_break_start_repeat_minutes: int  # lunch reminder's repeat
 
+    # office route (Sesame._office_route): when vpn_gateway is set, office
+    # days are auto-clocked through the Cisco VPN + corporate proxy instead
+    # of only reminded
+    vpn_gateway: str | None   # e.g. bar.vpn.example.com
+    office_proxy: str | None  # http://IP:PORT, reachable over the VPN
+    office_egress_ip: str | None  # public IP Sesame accepts for "Normal"
+
     tz: ZoneInfo
     headless: bool
     data_dir: Path
@@ -46,6 +53,12 @@ class Config:
         email = os.environ.get("SESAME_EMAIL", "")
         if not email:
             raise SystemExit("SESAME_EMAIL is required")
+
+        vpn_gateway = os.environ.get("VPN_GATEWAY", "").strip() or None
+        office_proxy = os.environ.get("OFFICE_PROXY", "").strip() or None
+        office_egress_ip = os.environ.get("OFFICE_EGRESS_IP", "").strip() or None
+        if vpn_gateway and not (office_proxy and office_egress_ip):
+            raise SystemExit("VPN_GATEWAY needs OFFICE_PROXY and OFFICE_EGRESS_IP")
 
         data_dir = Path(os.environ.get("DATA_DIR", "/data"))
         (data_dir / "screenshots").mkdir(parents=True, exist_ok=True)
@@ -73,6 +86,9 @@ class Config:
                 os.environ.get("OFFICE_REMIND_NAG_MINUTES", "10")),
             office_remind_break_start_repeat_minutes=int(
                 os.environ.get("OFFICE_REMIND_BREAK_START_REPEAT_MINUTES", "5")),
+            vpn_gateway=vpn_gateway,
+            office_proxy=office_proxy,
+            office_egress_ip=office_egress_ip,
             tz=ZoneInfo(os.environ.get("TZ", "Europe/Madrid")),
             headless=os.environ.get("HEADLESS", "true").lower() != "false",
             data_dir=data_dir,
