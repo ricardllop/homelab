@@ -5,7 +5,12 @@
 set -e
 case "$reason" in
 connect)
-    ip link set dev "$TUNDEV" up mtu "${INTERNAL_IP4_MTU:-1400}"
+    # the gateway's MTU black-holes full-size packets (small CONNECTs passed,
+    # Chromium's TLS handshake hung); 1200 keeps TCP segments small both ways
+    # shortcut: fixed cap, make it an env var if 1200 ever proves too big/small
+    mtu="${INTERNAL_IP4_MTU:-1400}"
+    [ "$mtu" -gt 1200 ] && mtu=1200
+    ip link set dev "$TUNDEV" up mtu "$mtu"
     ip addr add "$INTERNAL_IP4_ADDRESS/32" dev "$TUNDEV"
     ip route replace "$OFFICE_ROUTE/32" dev "$TUNDEV"
     # what the gateway offers, to debug an unreachable proxy
