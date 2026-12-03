@@ -39,18 +39,20 @@ MAX_API_PAGES = 25
 API_AUTH_HEADERS = ("authorization", "csid", "esid", "rsrc")
 
 # --- selectors, grouped here so UI changes only need edits in one place ---
-# Sesame dashboard (Spanish UI). The inactive clock button stays in the DOM
-# with display:none, so state/click selectors must require visibility.
-# Salir has a stable id (#button-click-sign-out); Entrar only has its text.
-BTN_CLOCK_IN = 'button:has-text("Entrar"):visible'
-BTN_CLOCK_OUT = '#button-click-sign-out:visible, button:has-text("Salir"):visible'
-# once clocked in, a separate "Pausa" button appears next to Salir — it starts
-# a break (opens the Descanso/Lunch dropdown below), it does NOT clock out.
-BTN_PAUSE = 'button:has-text("Pausa"):visible'
-# dashboard detection must also count the hidden one
-ANY_CLOCK_BTN = (
-    '#button-click-sign-out, button:has-text("Entrar"), button:has-text("Salir")'
+# Sesame dashboard: since the Dec 2026 release the clock controls are icon-only
+# buttons in the header "time-tracker pill", told apart by data-action
+# (start/resume = Entrar, pause = Pausa, stop = Salir; stop keeps the
+# #button-click-sign-out id). While a request is in flight each one is swapped
+# for a disabled aria-busy loader with the same data-action, hence :not().
+BTN_CLOCK_IN = (
+    'button[data-action="start"]:not([aria-busy]):visible, '
+    'button[data-action="resume"]:not([aria-busy]):visible'
 )
+BTN_CLOCK_OUT = 'button[data-action="stop"]:not([aria-busy]):visible'
+# Pausa starts a break (opens the Descanso/Lunch menu below), it does NOT clock out.
+BTN_PAUSE = 'button[data-action="pause"]:not([aria-busy]):visible'
+# dashboard detection must also count hidden/busy ones
+ANY_CLOCK_BTN = '[data-testid="time-tracker-pill"], #button-click-sign-out'
 # dropdown after Entrar offers "Normal" (in-office) and "Remote" (labels are
 # English even though the rest of the UI is Spanish). Company policy is
 # in-office on Thursdays, remote the rest of the week — adjust
@@ -77,9 +79,13 @@ def work_type_for_day(day: date, remote_days=()) -> str:
 
 
 def _dropdown_option(label: str) -> str:
-    # scoped to the popper container (class="dropdown ..." in both the Entrar
-    # and Pausa dumps) so matching text elsewhere on the page can't be clicked
-    return f'.dropdown button:has-text("{label}"):visible'
+    # scoped to the play/pause popover menus so matching text elsewhere on the
+    # page can't be clicked; has-text is a case-insensitive substring match,
+    # so "Normal" also hits the null work type's "Fichaje normal" label
+    return (
+        '[data-testid="time-tracker-play-menu"] button:has-text("{0}"):visible, '
+        '[data-testid="time-tracker-pause-menu"] button:has-text("{0}"):visible'
+    ).format(label)
 
 
 # /login-sso page: one email input + one "Accede con SSO" button (no type attr)

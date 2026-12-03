@@ -1,3 +1,4 @@
-playwright>=1.49,<2
+# shortcut: 1.65+ bundles a node that needs libatomic1 (missing in python:3.12-slim); add it to the Dockerfile apt deps before bumping
+playwright==1.64.0
 python-telegram-bot>=21.6,<23
 APScheduler>=3.10,<4
